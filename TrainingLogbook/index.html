@@ -1,0 +1,850 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { ChevronLeft, ChevronRight, CheckCircle, Circle, Activity, Calendar as CalendarIcon, RefreshCw, Zap, Trophy, MapPin, Clock, Home, List, Plus, Mountain, Timer } from 'lucide-react';
+
+// --- 訓練模式定義 (修改越野跑名稱為 Trail Run) ---
+const MODES = {
+  SPRINT: { id: 'SPRINT', name: 'Sprint', color: 'bg-[#FF3B30] text-white', supportsComplex: true, inMain: true, isRun: true },
+  VO2: { id: 'VO2', name: 'VO2 max Interval', color: 'bg-[#AF52DE] text-white', supportsComplex: true, inMain: true, isRun: true },
+  LT_INT: { id: 'LT_INT', name: 'LT Interval', color: 'bg-[#34C759] text-white', supportsComplex: true, inMain: true, isRun: true },
+  LT_TEMPO: { id: 'LT_TEMPO', name: 'LT Tempo', color: 'bg-[#FFCC00] text-black', supportsComplex: true, inMain: true, isRun: true },
+  LONG: { id: 'LONG', name: 'Long Run', color: 'bg-[#0040DD] text-white', supportsComplex: true, inMain: true, isRun: true },
+  EASY: { id: 'EASY', name: 'Easy Run', color: 'bg-[#5AC8FA] text-black', defaultDistUnit: 'km', defaultRestUnit: 'min', hasSets: false, supportsComplex: false, inMain: true, isRun: true },
+  TRAIL: { id: 'TRAIL', name: 'Trail Run', color: 'bg-gradient-to-r from-blue-500 to-green-500 text-white shadow-md', supportsComplex: false, inMain: true, isRun: true, isTrail: true },
+  
+  CUSTOM: { id: 'CUSTOM', name: '自定訓練', color: 'bg-gray-100 text-gray-800 ring-1 ring-gray-300', inMain: true, isCustom: true },
+  RIDE: { id: 'RIDE', name: 'Ride', color: 'bg-white text-slate-700 ring-1 ring-slate-200', inMain: false, isRun: false },
+  STRENGTH: { id: 'STRENGTH', name: 'Strength', color: 'bg-white text-slate-700 ring-1 ring-slate-200', inMain: false, isRun: false }
+};
+
+const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日'];
+
+const getStartOfWeek = (date) => {
+  const d = new Date(date);
+  const day = d.getDay();
+  const diff = d.getDate() - day + (day === 0 ? -6 : 1); 
+  return new Date(d.setDate(diff));
+};
+
+const formatDate = (date) => {
+  const d = new Date(date);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+const addDays = (date, days) => {
+  const d = new Date(date);
+  d.setDate(d.getDate() + days);
+  return d;
+};
+
+// 計算單一數值的公里數
+const toKm = (value, unit) => {
+  const val = parseFloat(value) || 0;
+  return unit === 'm' ? val / 1000 : val;
+};
+
+// AI 距離感應邏輯 (用於自定訓練)
+const extractDistance = (text) => {
+  if (!text) return 0;
+  try {
+    const mathRegex = /[\d\.\(\)\+\*xX\skm公里公尺]+/g;
+    const matches = text.match(mathRegex);
+    if (!matches) return 0;
+
+    let totalKm = 0;
+    matches.forEach(matchStr => {
+      let expr = matchStr.toLowerCase()
+        .replace(/公里|km|k/g, ' * 1000 ')
+        .replace(/公尺|m/g, ' * 1 ')
+        .replace(/x/g, '*')
+        .replace(/[^0-9\.\+\*\(\)\s]/g, ''); 
+      
+      if (/[0-9]/.test(expr)) {
+        try {
+          const resultMeters = new Function(`"use strict"; return (${expr})`)();
+          if (resultMeters && !isNaN(resultMeters)) totalKm += (resultMeters / 1000);
+        } catch (e) { }
+      }
+    });
+    return totalKm;
+  } catch(e) { return 0; }
+};
+
+// --- 核心：通用距離計算引擎 (加入 Cool Down 計算) ---
+const getWorkoutDistance = (w) => {
+  if (!w || !w.mode) return 0;
+  
+  if (w.mode === 'CUSTOM') {
+    if (!w.customSubMode || MODES[w.customSubMode]?.isRun) return extractDistance(w.notes);
+    return 0;
+  }
+  
+  if (w.mode === 'TRAIL') {
+    return parseFloat(w.trailDist) || 0;
+  }
+
+  // 處理新的複合訓練結構 (加入 Cool Down)
+  if (w.isComplex) {
+    let blockDist = 0;
+    let warmupKm = toKm(w.warmupDist, w.warmupUnit);
+    let cooldownKm = toKm(w.cooldownDist, w.cooldownUnit);
+    
+    (w.complexSteps || []).forEach(step => {
+      if (step.type === 'run') {
+        blockDist += toKm(step.distance, step.distUnit) * (parseFloat(step.sets) || 1);
+      } else if (step.type === 'rest' && step.restMode === 'distance') {
+        blockDist += toKm(step.distance, step.distUnit); // 舒緩跑/動態休息的距離
+      }
+    });
+    
+    return warmupKm + cooldownKm + (blockDist * (parseFloat(w.complexRepeat) || 1));
+  }
+
+  // 處理舊的單一結構 (向後相容)
+  return toKm(w.distance, w.distUnit) * (parseFloat(w.sets) || 1);
+};
+
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState('home');
+  const [currentDate, setCurrentDate] = useState(getStartOfWeek(new Date()));
+  const [workouts, setWorkouts] = useState({});
+  const [races, setRaces] = useState([]);
+  
+  const [selectedDay, setSelectedDay] = useState(null);
+  const [isWorkoutModalOpen, setIsWorkoutModalOpen] = useState(false);
+  const [isRaceModalOpen, setIsRaceModalOpen] = useState(false);
+  
+  const [animatingDir, setAnimatingDir] = useState(''); 
+  const touchStartX = useRef(0);
+  const touchStartY = useRef(0);
+  const isScrolling = useRef(false);
+  const [swipeOffset, setSwipeOffset] = useState(0);
+
+  const pageTouchStartX = useRef(0);
+  const [pageSwipeOffset, setPageSwipeOffset] = useState(0);
+
+  useEffect(() => {
+    const savedWorkouts = localStorage.getItem('run_tracker_v5_workouts');
+    const savedRaces = localStorage.getItem('run_tracker_v5_races');
+    if (savedWorkouts) setWorkouts(JSON.parse(savedWorkouts));
+    if (savedRaces) setRaces(JSON.parse(savedRaces));
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem('run_tracker_v5_workouts', JSON.stringify(workouts));
+    localStorage.setItem('run_tracker_v5_races', JSON.stringify(races));
+  }, [workouts, races]);
+
+  const changeWeek = (direction) => {
+    setAnimatingDir(direction === 1 ? 'exit-left' : 'exit-right');
+    setTimeout(() => {
+      setCurrentDate(prev => addDays(prev, direction * 7));
+      setAnimatingDir(direction === 1 ? 'enter-right' : 'enter-left');
+      setSwipeOffset(0);
+      setTimeout(() => setAnimatingDir(''), 300);
+    }, 200);
+  };
+
+  const handleScheduleTouchStart = (e) => {
+    e.stopPropagation(); 
+    touchStartX.current = e.touches[0].clientX;
+    touchStartY.current = e.touches[0].clientY;
+    isScrolling.current = false;
+  };
+
+  const handleScheduleTouchMove = (e) => {
+    e.stopPropagation();
+    const diffX = e.touches[0].clientX - touchStartX.current;
+    const diffY = e.touches[0].clientY - touchStartY.current;
+    if (!isScrolling.current && Math.abs(diffY) > Math.abs(diffX)) isScrolling.current = true;
+    if (!isScrolling.current) setSwipeOffset(diffX * 0.35);
+  };
+
+  const handleScheduleTouchEnd = (e) => {
+    e.stopPropagation();
+    if (isScrolling.current) { setSwipeOffset(0); return; }
+    const distance = touchStartX.current - e.changedTouches[0].clientX;
+    if (distance > 80) changeWeek(1);
+    else if (distance < -80) changeWeek(-1);
+    else setSwipeOffset(0);
+  };
+
+  const handlePageTouchStart = (e) => { pageTouchStartX.current = e.touches[0].clientX; };
+  const handlePageTouchMove = (e) => { setPageSwipeOffset(e.touches[0].clientX - pageTouchStartX.current); };
+  const handlePageTouchEnd = (e) => {
+    const distance = pageTouchStartX.current - e.changedTouches[0].clientX;
+    if (distance > 100 && activeTab === 'home') setActiveTab('schedule');
+    else if (distance < -100 && activeTab === 'schedule') setActiveTab('home');
+    setPageSwipeOffset(0);
+  };
+
+  const weekDays = useMemo(() => Array.from({ length: 7 }).map((_, i) => addDays(currentDate, i)), [currentDate]);
+  
+  const m1 = weekDays[0].getMonth() + 1;
+  const m2 = weekDays[6].getMonth() + 1;
+  const monthDisplay = m1 === m2 ? `${m1}月` : `${m1}/${m2}月`;
+
+  const calculateTotal = (startDate, days) => {
+    let planned = 0, completed = 0;
+    for (let i = 0; i < days; i++) {
+      const d = workouts[formatDate(addDays(startDate, i))];
+      if (d && d.mode) {
+        let km = getWorkoutDistance(d);
+        planned += km;
+        if (d.completed) completed += km;
+      }
+    }
+    return { planned: planned.toFixed(1), completed: completed.toFixed(1) };
+  };
+
+  const weekStats = useMemo(() => calculateTotal(currentDate, 7), [currentDate, workouts]);
+  const monthStats = useMemo(() => calculateTotal(new Date(currentDate.getFullYear(), currentDate.getMonth(), 1), 31), [currentDate, workouts]);
+
+  // --- 複合訓練 UI 渲染器 (僅顯示主課表，不含暖身與冷卻跑) ---
+  const renderComplexSummary = (w) => {
+    if (!w.complexSteps || w.complexSteps.length === 0) return <span className="text-sm font-black text-slate-800">複合訓練設定中...</span>;
+    
+    const runSteps = w.complexSteps.filter(s => s.type === 'run');
+    if (runSteps.length === 0) return null;
+
+    const content = runSteps.map((s, idx) => {
+      const distStr = s.distance + (s.distUnit === 'km' ? 'k' : s.distUnit);
+      const setsNum = parseInt(s.sets) || 1;
+      return (
+        <React.Fragment key={idx}>
+          {idx > 0 && <span className="text-slate-400 mx-1 font-bold">+</span>}
+          <span className="text-blue-500">{distStr}</span>
+          {setsNum > 1 && <span className="text-slate-400 font-bold">*</span>}
+          {setsNum > 1 && <span className="text-green-500">{setsNum}</span>}
+          {s.pace && <span className="text-slate-400 font-bold ml-0.5">@</span>}
+          {s.pace && <span className="text-orange-500">{s.pace}</span>}
+        </React.Fragment>
+      );
+    });
+
+    const repNum = parseInt(w.complexRepeat) || 1;
+    return (
+      <div className="text-[13px] font-black tracking-tight flex flex-wrap items-center mt-0.5 leading-tight">
+        {repNum > 1 ? (
+          <>
+            <span className="text-slate-400 mr-0.5">(</span>
+            {content}
+            <span className="text-slate-400 ml-0.5">) * </span>
+            <span className="text-green-500 ml-0.5">{repNum}</span>
+          </>
+        ) : content}
+      </div>
+    );
+  };
+
+  return (
+    <div 
+      className="min-h-screen bg-[#E8F0F7] text-slate-900 font-sans flex flex-col relative overflow-hidden"
+      onTouchStart={handlePageTouchStart}
+      onTouchMove={handlePageTouchMove}
+      onTouchEnd={handlePageTouchEnd}
+    >
+      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0">
+        <div className="absolute top-[-10%] left-[-10%] w-[70%] h-[60%] bg-blue-300/20 rounded-full blur-[120px]"></div>
+        <div className="absolute bottom-[-10%] right-[-10%] w-[60%] h-[50%] bg-indigo-300/20 rounded-full blur-[100px]"></div>
+      </div>
+
+      <div className="relative z-10 flex flex-col flex-1 pb-20">
+        {/* --- 主頁 --- */}
+        {activeTab === 'home' && (
+          <div className="flex-1 flex flex-col animate-in fade-in slide-in-from-left-4 duration-300">
+            <header className="pt-10 pb-6 px-6 bg-white/30 backdrop-blur-2xl border-b border-white/40 shadow-sm">
+              <div className="flex justify-between items-center mb-4">
+                <div className="flex items-center gap-2">
+                  <div className="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center shadow-lg"><Activity className="text-white" size={22} /></div>
+                  <h1 className="text-2xl font-black tracking-tighter text-slate-800">主頁總覽</h1>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3 mb-4">
+                <StatBox label="本周完成" completed={weekStats.completed} total={weekStats.planned} color="bg-blue-600" />
+                <StatBox label="本月目標" completed={monthStats.completed} total={monthStats.planned} color="bg-indigo-600" />
+              </div>
+              <div className="bg-white/60 backdrop-blur-md rounded-2xl p-4 border border-white shadow-sm">
+                <h3 className="text-[11px] font-black text-slate-400 uppercase tracking-widest mb-2">本週訓練曲線 (km)</h3>
+                <WeeklyChart weekDays={weekDays} workouts={workouts} />
+                <div className="flex gap-4 justify-center mt-2">
+                  <div className="flex items-center gap-1"><div className="w-2 h-2 rounded-full bg-slate-300"></div><span className="text-[10px] font-bold text-slate-400">計畫里數</span></div>
+                  <div className="flex items-center gap-1"><div className="w-2 h-2 rounded-full bg-blue-500"></div><span className="text-[10px] font-bold text-slate-600">完成里數</span></div>
+                </div>
+              </div>
+            </header>
+
+            <div className="flex-1 px-5 pt-6 pb-10 overflow-y-auto">
+              <div className="flex justify-between items-end mb-4 px-1">
+                <h2 className="text-lg font-black text-slate-800">我的比賽日程</h2>
+                <button onClick={() => setIsRaceModalOpen(true)} className="text-sm font-bold text-blue-600 bg-blue-100/50 px-3 py-1 rounded-full">+ 新增比賽</button>
+              </div>
+              <div className="space-y-3">
+                {races.length === 0 ? (
+                  <div className="text-center py-10 bg-white/40 border border-white/50 rounded-2xl">
+                    <Trophy className="mx-auto mb-2 text-slate-300" size={32} />
+                    <p className="text-sm font-bold text-slate-400">尚未加入任何比賽</p>
+                  </div>
+                ) : (
+                  races.sort((a,b) => new Date(a.date) - new Date(b.date)).map(race => (
+                    <RaceCard key={race.id} race={race} onDelete={(id) => setRaces(races.filter(r => r.id !== id))} />
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* --- 訓練課表 --- */}
+        {activeTab === 'schedule' && (
+          <div className="flex-1 flex flex-col animate-in fade-in slide-in-from-right-4 duration-300">
+             <header className="pt-10 pb-4 px-6 bg-white/30 backdrop-blur-2xl border-b border-white/40 shadow-sm flex-shrink-0">
+               <div className="flex justify-between items-center">
+                 <h1 className="text-xl font-black tracking-tighter text-slate-800">本周課表</h1>
+                 {/* 頂端加入每周計劃訓練里數及完成訓練里數 */}
+                 <div className="text-sm font-black text-blue-700 bg-blue-100/60 px-3 py-1.5 rounded-full border border-blue-200/50 flex items-center gap-1.5">
+                    <Activity size={14} />
+                    {weekStats.completed} / {weekStats.planned} km
+                 </div>
+               </div>
+             </header>
+
+            <nav className="flex justify-between items-center px-6 py-4 flex-shrink-0">
+              <button onClick={() => changeWeek(-1)} className="p-2.5 bg-white/60 backdrop-blur-md rounded-full shadow-sm border border-white/80 active:scale-90 transition"><ChevronLeft size={20}/></button>
+              <div className="text-center">
+                  <span className="block text-sm font-black text-slate-700">{currentDate.getFullYear()}年 {monthDisplay}</span>
+                  <span className="text-[10px] text-slate-400 font-bold uppercase tracking-widest">{weekDays[0].getDate()} - {weekDays[6].getDate()} 日</span>
+              </div>
+              <button onClick={() => changeWeek(1)} className="p-2.5 bg-white/60 backdrop-blur-md rounded-full shadow-sm border border-white/80 active:scale-90 transition"><ChevronRight size={20}/></button>
+            </nav>
+
+            <main 
+              className={`flex-1 overflow-y-auto px-4 pb-12 flex flex-col gap-2 transition-all duration-300 ease-out ${
+                animatingDir.includes('exit') ? 'opacity-0 scale-[0.98]' : 'opacity-100 scale-100'
+              }`}
+              style={{ transform: animatingDir === '' ? `translateX(${swipeOffset}px)` : undefined }}
+              onTouchStart={handleScheduleTouchStart}
+              onTouchMove={handleScheduleTouchMove}
+              onTouchEnd={handleScheduleTouchEnd}
+            >
+              {weekDays.map((date, i) => {
+                const dStr = formatDate(date);
+                const w = workouts[dStr];
+                const isToday = formatDate(new Date()) === dStr;
+                
+                let dotColorClass = 'bg-slate-200';
+                let aiDetectedDist = 0;
+                let dailyTotalKm = 0; // 計算當日總里數
+                
+                if (w?.mode) {
+                   dailyTotalKm = getWorkoutDistance(w);
+
+                   if (w.mode === 'CUSTOM') {
+                       const subMode = w.customSubMode ? MODES[w.customSubMode] : null;
+                       dotColorClass = subMode ? subMode.color.split(' ')[0] : MODES.CUSTOM.color.split(' ')[0];
+                       if (!subMode || subMode.isRun) aiDetectedDist = extractDistance(w.notes);
+                   } else {
+                       dotColorClass = MODES[w.mode].color.split(' ')[0];
+                   }
+                }
+
+                return (
+                  <div 
+                    key={dStr}
+                    onClick={() => { setSelectedDay(dStr); setIsWorkoutModalOpen(true); }}
+                    className={`flex-shrink-0 min-h-[76px] flex items-center bg-white/40 backdrop-blur-xl border border-white/50 rounded-[22px] px-4 py-3 shadow-sm active:scale-[0.98] transition-all cursor-pointer ${isToday ? 'bg-white/70 ring-2 ring-blue-500/30' : ''}`}
+                  >
+                    <div className="w-10 border-r border-slate-200/40 pr-3 text-center shrink-0">
+                      <span className={`text-sm font-black ${isToday ? 'text-blue-600' : 'text-slate-400'}`}>{WEEKDAYS[i]}</span>
+                      <div className="text-[10px] font-bold text-slate-300">{date.getDate()}</div>
+                    </div>
+                    
+                    <div className="flex-1 px-4 overflow-hidden flex flex-col justify-center">
+                      {w?.mode ? (
+                        <>
+                          <div className="flex items-center gap-2 mb-0.5">
+                            <div className={`w-2 h-4 rounded-full shrink-0 ${dotColorClass} ring-1 ring-black/5`}></div>
+                            <span className="text-sm font-black text-slate-800 truncate">
+                              {w.mode === 'CUSTOM' ? (w.customSubMode ? MODES[w.customSubMode].name : '自定訓練') : MODES[w.mode].name}
+                            </span>
+                            {w.mode === 'TRAIL' && <Mountain size={12} className="text-green-600" />}
+                            {aiDetectedDist > 0 && <span className="text-[9px] bg-blue-100 text-blue-600 px-1.5 py-0.5 rounded-md font-black">AI: {aiDetectedDist}km</span>}
+                          </div>
+
+                          {/* 渲染不同模式的專屬資訊列 */}
+                          {w.mode === 'TRAIL' && (
+                             <div className="text-[11px] font-bold text-slate-600 flex gap-2 mt-0.5">
+                               <span>{w.trailDist}km</span>
+                               <span className="text-green-600">^{w.trailElev}m</span>
+                               {w.trailEph && <span className="text-blue-600 bg-blue-100/50 px-1 rounded">EPH {w.trailEph}</span>}
+                             </div>
+                          )}
+
+                          {w.isComplex && w.mode !== 'TRAIL' && (
+                             renderComplexSummary(w)
+                          )}
+
+                          {!w.isComplex && w.mode !== 'TRAIL' && w.mode !== 'CUSTOM' && (
+                             <div className="text-[12px] font-black tracking-tight text-slate-700 mt-0.5">
+                               <span className="text-blue-500">{w.distance}{w.distUnit}</span>
+                               {w.sets > 1 && <span className="text-slate-400 mx-1">*</span>}
+                               {w.sets > 1 && <span className="text-green-500">{w.sets}</span>}
+                               {w.pace && <span className="text-slate-400 mx-1">@</span>}
+                               {w.pace && <span className="text-orange-500">{w.pace}</span>}
+                             </div>
+                          )}
+
+                          {w.notes && <span className="text-[10px] text-slate-400 font-medium leading-tight line-clamp-1 italic mt-1">{w.notes}</span>}
+                        </>
+                      ) : (
+                        <span className="text-sm text-slate-300 font-bold tracking-widest italic ml-4">REST DAY</span>
+                      )}
+                    </div>
+
+                    <div className="pl-3 border-l border-slate-200/40 shrink-0 flex flex-col items-center justify-center gap-1.5 min-w-[48px]">
+                      <button 
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setWorkouts(prev => ({ ...prev, [dStr]: { ...prev[dStr], completed: !prev[dStr]?.completed } }));
+                        }}
+                      >
+                        {w?.completed ? <CheckCircle size={24} className="text-green-500 fill-green-50" /> : <Circle size={24} className="text-slate-200" />}
+                      </button>
+                      {/* 在方格右側顯示當天總里數 */}
+                      {dailyTotalKm > 0 && (
+                        <span className="text-[9px] font-black text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">
+                          {dailyTotalKm.toFixed(1)} km
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </main>
+          </div>
+        )}
+      </div>
+
+      <div className="fixed bottom-0 left-0 right-0 h-20 bg-white/70 backdrop-blur-2xl border-t border-white/50 px-6 flex justify-around items-center z-50 shadow-[0_-10px_40px_rgba(0,0,0,0.03)]">
+        <button onClick={() => setActiveTab('home')} className={`flex flex-col items-center gap-1 transition-all ${activeTab === 'home' ? 'text-blue-600 scale-110' : 'text-slate-400 hover:text-slate-600'}`}>
+          <Home size={24} strokeWidth={activeTab === 'home' ? 2.5 : 2} />
+          <span className="text-[10px] font-black">主頁</span>
+        </button>
+        <button onClick={() => setActiveTab('schedule')} className={`flex flex-col items-center gap-1 transition-all ${activeTab === 'schedule' ? 'text-blue-600 scale-110' : 'text-slate-400 hover:text-slate-600'}`}>
+          <List size={24} strokeWidth={activeTab === 'schedule' ? 2.5 : 2} />
+          <span className="text-[10px] font-black">課表</span>
+        </button>
+      </div>
+
+      {isWorkoutModalOpen && (
+        <WorkoutModal 
+          dateStr={selectedDay} 
+          data={workouts[selectedDay] || {}}
+          onSave={(data) => { setWorkouts(prev => ({ ...prev, [selectedDay]: data })); setIsWorkoutModalOpen(false); }}
+          onClose={() => setIsWorkoutModalOpen(false)}
+        />
+      )}
+
+      {isRaceModalOpen && (
+        <RaceModal 
+          onSave={(race) => { setRaces([...races, race]); setIsRaceModalOpen(false); }}
+          onClose={() => setIsRaceModalOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+// --- WeeklyChart 更新支援複合結構與越野跑 ---
+function WeeklyChart({ weekDays, workouts }) {
+  const chartData = weekDays.map((date) => {
+    const w = workouts[formatDate(date)];
+    let planned = w?.mode ? getWorkoutDistance(w) : 0;
+    return { planned, completed: w?.completed ? planned : 0 };
+  });
+
+  const width = 300, height = 120, padTop = 15, padBottom = 25, padX = 20;
+  const maxVal = Math.max(...chartData.map(d => Math.max(d.planned, d.completed)), 10);
+  
+  const getX = (index) => padX + (index * ((width - padX * 2) / 6));
+  const getY = (val) => height - padBottom - ((val / maxVal) * (height - padTop - padBottom));
+
+  const plannedPath = chartData.map((d, i) => `${i === 0 ? 'M' : 'L'} ${getX(i)} ${getY(d.planned)}`).join(' ');
+  const completedPath = chartData.map((d, i) => `${i === 0 ? 'M' : 'L'} ${getX(i)} ${getY(d.completed)}`).join(' ');
+
+  return (
+    <div className="w-full flex justify-center">
+      <svg width="100%" viewBox={`0 0 ${width} ${height}`} className="overflow-visible font-sans">
+        {[0, 0.5, 1].map(ratio => (
+          <line key={ratio} x1={padX} y1={getY(maxVal * ratio)} x2={width - padX} y2={getY(maxVal * ratio)} stroke="#E2E8F0" strokeWidth="1" strokeDasharray="4 4" />
+        ))}
+        {WEEKDAYS.map((day, i) => (
+          <text key={day} x={getX(i)} y={height - 5} fontSize="10" fill="#94A3B8" textAnchor="middle" fontWeight="bold">{day}</text>
+        ))}
+        <path d={plannedPath} fill="none" stroke="#CBD5E1" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+        <path d={completedPath} fill="none" stroke="#2563EB" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" />
+        {chartData.map((d, i) => (
+          <g key={i}>
+            <circle cx={getX(i)} cy={getY(d.planned)} r="3" fill="#CBD5E1" />
+            {d.completed > 0 && <circle cx={getX(i)} cy={getY(d.completed)} r="4" fill="#2563EB" stroke="white" strokeWidth="1.5" />}
+          </g>
+        ))}
+      </svg>
+    </div>
+  );
+}
+
+function RaceCard({ race, onDelete }) {
+  const diffTime = new Date(race.date) - new Date();
+  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  
+  return (
+    <div className="bg-white/60 backdrop-blur-md rounded-[24px] p-5 border border-white shadow-sm relative overflow-hidden group">
+      <div className="flex justify-between items-start mb-3">
+        <div>
+          <span className={`text-[10px] font-black uppercase tracking-widest px-2 py-1 rounded-md mb-2 inline-block ${race.type === '路賽' ? 'bg-blue-100 text-blue-700' : 'bg-green-100 text-green-700'}`}>
+            {race.type} • {race.distance}
+          </span>
+          <h3 className="text-lg font-black text-slate-800 leading-tight">{race.name}</h3>
+        </div>
+        <div className="text-center bg-slate-900 text-white rounded-xl px-3 py-2 shadow-lg">
+          <span className="block text-2xl font-black leading-none">{diffDays >= 0 ? diffDays : '-'}</span>
+          <span className="text-[9px] font-bold uppercase tracking-widest opacity-70">Days</span>
+        </div>
+      </div>
+      
+      <div className="space-y-1.5 mt-4 pt-4 border-t border-slate-200/50">
+        <div className="flex items-center gap-2 text-sm text-slate-600 font-medium"><CalendarIcon size={14} className="text-slate-400"/> <span>{race.date}</span></div>
+        <div className="flex items-center gap-2 text-sm text-slate-600 font-medium"><Clock size={14} className="text-slate-400"/> <span>{race.time} 起步</span></div>
+        <div className="flex items-center gap-2 text-sm text-slate-600 font-medium"><MapPin size={14} className="text-slate-400"/> <span>{race.location}</span></div>
+      </div>
+      <button onClick={() => onDelete(race.id)} className="absolute top-4 right-20 text-[11px] text-red-400 font-bold opacity-0 group-hover:opacity-100 transition">刪除</button>
+    </div>
+  );
+}
+
+function StatBox({ label, completed, total, color }) {
+  const percent = Math.min((completed / total) * 100, 100) || 0;
+  return (
+    <div className="bg-white/60 backdrop-blur-md p-3.5 rounded-2xl border border-white shadow-sm overflow-hidden">
+      <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">{label}</p>
+      <div className="flex items-baseline gap-1">
+        <span className="text-xl font-black text-slate-800">{completed}</span>
+        <span className="text-[10px] font-bold text-slate-400 italic">/ {total} km</span>
+      </div>
+      <div className="mt-2 h-1 w-full bg-slate-200/50 rounded-full overflow-hidden">
+        <div className={`h-full ${color} rounded-full transition-all duration-1000`} style={{ width: `${percent}%` }}></div>
+      </div>
+    </div>
+  );
+}
+
+function RaceModal({ onSave, onClose }) {
+  const [form, setForm] = useState({ name: '', type: '路賽', date: '', time: '', location: '' });
+  const [distMode, setDistMode] = useState(''); 
+  const [customDist, setCustomDist] = useState(''); 
+  const presets = ['3km', '5km', '10km', '半馬', '全馬', '自設距離'];
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-slate-900/40 backdrop-blur-md p-0 sm:p-4">
+      <div className="bg-white w-full max-w-lg rounded-t-[40px] sm:rounded-[40px] shadow-2xl overflow-hidden flex flex-col animate-in slide-in-from-bottom duration-300">
+        <div className="px-8 py-6 border-b border-slate-50 flex justify-between items-center bg-white/80">
+          <button onClick={onClose} className="text-slate-400 text-sm font-bold">取消</button>
+          <div className="text-center"><h2 className="text-lg font-black text-slate-800">新增比賽</h2></div>
+          <button onClick={() => onSave({ ...form, distance: distMode === '自設距離' ? customDist : distMode || '-', id: Date.now().toString() })} className="text-blue-600 font-black px-5 py-1.5 bg-blue-50 rounded-full" disabled={!form.name || !form.date || !distMode}>新增</button>
+        </div>
+        <div className="flex-1 overflow-y-auto p-8 space-y-5 max-h-[75vh]">
+          {/* 表單內容保持不變 */}
+          <div className="space-y-2"><label className="text-[11px] font-black text-slate-400 uppercase tracking-widest">賽事名稱</label><input type="text" value={form.name} onChange={e => setForm({...form, name: e.target.value})} className="w-full bg-slate-50 py-3.5 px-4 rounded-2xl border border-slate-100 outline-none focus:ring-2 focus:ring-blue-500 font-bold" /></div>
+          <div className="space-y-2"><label className="text-[11px] font-black text-slate-400 uppercase tracking-widest">性質</label><div className="flex gap-3"><button onClick={()=>setForm({...form, type: '路賽'})} className={`flex-1 py-3 rounded-xl font-black text-sm transition-all border-2 ${form.type === '路賽' ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-transparent bg-slate-50 text-slate-500'}`}>路賽</button><button onClick={()=>setForm({...form, type: '山賽'})} className={`flex-1 py-3 rounded-xl font-black text-sm transition-all border-2 ${form.type === '山賽' ? 'border-green-500 bg-green-50 text-green-700' : 'border-transparent bg-slate-50 text-slate-500'}`}>山賽</button></div></div>
+          <div className="space-y-3"><label className="text-[11px] font-black text-slate-400 uppercase tracking-widest">距離</label><div className="flex flex-wrap gap-2">{presets.map(p => (<button key={p} onClick={() => setDistMode(p)} className={`px-4 py-2 rounded-full text-sm font-bold transition-all border-2 ${distMode === p ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-transparent bg-slate-50 text-slate-500'}`}>{p}</button>))}</div>{distMode === '自設距離' && (<input type="text" value={customDist} onChange={e => setCustomDist(e.target.value)} className="w-full bg-slate-50 py-3.5 px-4 rounded-2xl border border-blue-200 outline-none focus:ring-2 focus:ring-blue-500 font-bold animate-in fade-in" placeholder="輸入距離" />)}</div>
+          <div className="grid grid-cols-2 gap-4"><div className="space-y-2"><label className="text-[11px] font-black text-slate-400 uppercase tracking-widest">日期</label><input type="date" value={form.date} onChange={e => setForm({...form, date: e.target.value})} className="w-full bg-slate-50 py-3.5 px-4 rounded-2xl border border-slate-100 outline-none font-bold text-sm" /></div><div className="space-y-2"><label className="text-[11px] font-black text-slate-400 uppercase tracking-widest">起步時間</label><input type="time" value={form.time} onChange={e => setForm({...form, time: e.target.value})} className="w-full bg-slate-50 py-3.5 px-4 rounded-2xl border border-slate-100 outline-none font-bold text-sm" /></div></div>
+          <div className="space-y-2 pb-10"><label className="text-[11px] font-black text-slate-400 uppercase tracking-widest">地點</label><input type="text" value={form.location} onChange={e => setForm({...form, location: e.target.value})} className="w-full bg-slate-50 py-3.5 px-4 rounded-2xl border border-slate-100 outline-none font-bold" /></div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// --- 大幅升級：WorkoutModal 支援冷卻跑 (Cool Down) 及去除 Emoji ---
+function WorkoutModal({ dateStr, data, onSave, onClose }) {
+  const [form, setForm] = useState({
+    mode: '', customSubMode: '', notes: '',
+    // 舊有/基本結構
+    distance: '', distUnit: 'km', sets: '1', pace: '', rest: '', restUnit: 'min',
+    
+    // Trail Run專用
+    trailDist: '', trailElev: '', trailHour: '', trailMin: '', trailEph: '',
+    
+    // 複合訓練專用 (Complex)
+    isComplex: false,
+    warmupDist: '', warmupUnit: 'km',
+    cooldownDist: '', cooldownUnit: 'km', // 加入 Cool Down 狀態
+    complexSteps: [], 
+    complexRepeat: '1',
+    ...data
+  });
+
+  const [showAddMenu, setShowAddMenu] = useState(false);
+
+  // 當選擇新模式時的初始化邏輯
+  const updateMode = (newMode) => {
+    const cfg = MODES[newMode];
+    setForm(prev => {
+      let next = { ...prev, mode: newMode, customSubMode: '' };
+      
+      // 開啟/關閉複合模式
+      if (cfg?.supportsComplex) {
+        next.isComplex = true;
+        // 如果原本是空的，初始化一個預設結構
+        if (!prev.complexSteps || prev.complexSteps.length === 0) {
+           next.complexSteps = [{ id: Date.now(), type: 'run', distance: prev.distance||'', distUnit: prev.distUnit||'km', sets: prev.sets||'1', pace: prev.pace||'' }];
+        }
+      } else {
+        next.isComplex = false;
+      }
+      return next;
+    });
+  };
+
+  const update = (key, val) => setForm(prev => ({ ...prev, [key]: val }));
+
+  // --- 越野跑雙向 EPH 計算引擎 ---
+  const handleTrailCalc = (changedField, value) => {
+    setForm(prev => {
+      let next = { ...prev, [changedField]: value };
+      const d = parseFloat(next.trailDist) || 0;
+      const e = parseFloat(next.trailElev) || 0;
+      
+      if (changedField === 'trailEph') {
+        // 輸入 EPH -> 推算時間
+        const eph = parseFloat(value);
+        if (eph > 0) {
+          const totalHours = (d + e * 0.01) / eph;
+          next.trailHour = Math.floor(totalHours).toString();
+          next.trailMin = Math.round((totalHours - Math.floor(totalHours)) * 60).toString();
+        }
+      } else {
+        // 輸入 距離/爬升/時間 -> 推算 EPH
+        const h = parseFloat(next.trailHour) || 0;
+        const m = parseFloat(next.trailMin) || 0;
+        const totalHours = h + (m / 60);
+        if (totalHours > 0) {
+          next.trailEph = ((d + e * 0.01) / totalHours).toFixed(1);
+        } else {
+          next.trailEph = '';
+        }
+      }
+      return next;
+    });
+  };
+
+  // --- 複合訓練操作 ---
+  const addComplexStep = (type) => {
+    const newStep = type === 'run' 
+      ? { id: Date.now(), type: 'run', distance: '', distUnit: 'm', sets: '1', pace: '' }
+      : { id: Date.now(), type: 'rest', restMode: 'time', timeValue: '', timeUnit: 'min', distance: '', distUnit: 'm' };
+    
+    setForm(prev => ({ ...prev, complexSteps: [...prev.complexSteps, newStep] }));
+    setShowAddMenu(false);
+  };
+
+  const updateComplexStep = (id, field, value) => {
+    setForm(prev => ({
+      ...prev,
+      complexSteps: prev.complexSteps.map(s => s.id === id ? { ...s, [field]: value } : s)
+    }));
+  };
+
+  const removeComplexStep = (id) => {
+    setForm(prev => ({ ...prev, complexSteps: prev.complexSteps.filter(s => s.id !== id) }));
+  };
+
+  const mainModes = Object.entries(MODES).filter(([_, cfg]) => cfg.inMain);
+  const customSubModes = Object.entries(MODES).filter(([id, _]) => id !== 'CUSTOM');
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center bg-slate-900/40 backdrop-blur-md p-0 sm:p-4">
+      <div className="bg-white w-full max-w-lg rounded-t-[40px] sm:rounded-[40px] shadow-2xl overflow-hidden flex flex-col animate-in slide-in-from-bottom duration-300">
+        <div className="px-6 py-5 border-b border-slate-50 flex justify-between items-center bg-white/80 sticky top-0 z-10">
+          <button onClick={onClose} className="text-slate-400 text-sm font-bold w-12 text-left">取消</button>
+          <div className="text-center"><h2 className="text-[16px] font-black text-slate-800">{dateStr}</h2></div>
+          <button onClick={() => onSave(form)} className="text-blue-600 font-black text-sm px-4 py-1.5 bg-blue-50 rounded-full w-auto">儲存課表</button>
+        </div>
+        
+        <div className="flex-1 overflow-y-auto p-6 space-y-6 max-h-[75vh]">
+          {/* 模式選單 */}
+          <div className="space-y-3">
+            <label className="text-[10px] font-black text-slate-300 uppercase tracking-widest px-1">選擇訓練模式</label>
+            <div className="grid grid-cols-2 gap-2">
+              {mainModes.map(([id, cfg]) => (
+                <button
+                  key={id} onClick={() => updateMode(id)}
+                  className={`py-3 px-3 rounded-2xl text-[13px] font-black transition-all border-2 flex items-center justify-center gap-1.5 ${
+                    form.mode === id ? `${cfg.color} border-transparent shadow-lg shadow-blue-100 scale-[1.02]` : 'bg-slate-50 border-slate-50 text-slate-500 hover:bg-slate-100'
+                  }`}
+                >
+                  {id === 'TRAIL' && <Mountain size={14} className={form.mode === id ? "text-white" : "text-green-500"}/>}
+                  {cfg.name}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {form.mode === 'CUSTOM' && (
+            <div className="space-y-4 p-4 bg-slate-50 rounded-[24px] border border-slate-100">
+               <div className="flex flex-wrap gap-2">
+                {customSubModes.map(([id, cfg]) => (
+                  <button key={id} onClick={() => update('customSubMode', id)} className={`px-3 py-2 rounded-xl text-[11px] font-black transition-all border-2 ${form.customSubMode === id ? `${cfg.color.replace('bg-white', 'bg-blue-50')} border-transparent shadow-md ring-2 ring-blue-500/30` : 'bg-white border-transparent text-slate-500'}`}>{cfg.name}</button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Trail Run 專屬表單 */}
+          {form.mode === 'TRAIL' && (
+            <div className="space-y-4 bg-gradient-to-b from-blue-50 to-green-50/30 p-5 rounded-[24px] border border-green-100 animate-in fade-in">
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black text-slate-500">距離 (km)</label>
+                  <input type="number" value={form.trailDist} onChange={e => handleTrailCalc('trailDist', e.target.value)} className="w-full bg-white py-3 px-4 rounded-xl border border-white shadow-sm outline-none focus:ring-2 focus:ring-green-400 font-black text-lg text-slate-700" placeholder="0" />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-black text-slate-500">總爬升 (m)</label>
+                  <input type="number" value={form.trailElev} onChange={e => handleTrailCalc('trailElev', e.target.value)} className="w-full bg-white py-3 px-4 rounded-xl border border-white shadow-sm outline-none focus:ring-2 focus:ring-green-400 font-black text-lg text-slate-700" placeholder="0" />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-black text-slate-500">預計時間</label>
+                <div className="flex items-center gap-2">
+                  <div className="flex-1 flex bg-white rounded-xl border border-white shadow-sm focus-within:ring-2 focus-within:ring-green-400">
+                    <input type="number" value={form.trailHour} onChange={e => handleTrailCalc('trailHour', e.target.value)} className="w-full bg-transparent py-3 px-4 outline-none font-black text-center" placeholder="0" /><span className="flex items-center pr-3 text-xs font-bold text-slate-400">小時</span>
+                  </div>
+                  <div className="flex-1 flex bg-white rounded-xl border border-white shadow-sm focus-within:ring-2 focus-within:ring-green-400">
+                    <input type="number" value={form.trailMin} onChange={e => handleTrailCalc('trailMin', e.target.value)} className="w-full bg-transparent py-3 px-4 outline-none font-black text-center" placeholder="0" /><span className="flex items-center pr-3 text-xs font-bold text-slate-400">分鐘</span>
+                  </div>
+                </div>
+              </div>
+              <div className="space-y-1.5 pt-2">
+                <label className="text-[10px] font-black text-slate-500 flex justify-between">
+                  <span>EPH (換算平地配速)</span>
+                  <span className="text-[9px] text-blue-500">雙向自動計算</span>
+                </label>
+                <div className="flex items-center bg-blue-600 rounded-xl shadow-md shadow-blue-200 overflow-hidden focus-within:ring-2 focus-within:ring-blue-400">
+                  <div className="pl-4 pr-2"><Zap size={16} className="text-blue-200" /></div>
+                  <input type="number" step="0.1" value={form.trailEph} onChange={e => handleTrailCalc('trailEph', e.target.value)} className="w-full bg-transparent py-3 px-2 outline-none font-black text-xl text-white placeholder:text-blue-300" placeholder="0.0" />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 複合訓練專屬表單 (Sprint, VO2, LT_INT, LT_TEMPO, LONG 等) */}
+          {form.isComplex && form.mode !== 'TRAIL' && (
+            <div className="space-y-6 animate-in fade-in">
+              {/* 熱身 */}
+              <div className="bg-slate-50 p-4 rounded-[20px] flex items-center justify-between border border-slate-100">
+                <span className="text-[12px] font-black text-slate-600 flex items-center gap-2"><div className="w-1.5 h-4 bg-orange-400 rounded-full"></div>熱身 (Warm-up)</span>
+                <div className="flex bg-white rounded-xl shadow-sm border border-slate-100 w-32 overflow-hidden">
+                  <input type="number" value={form.warmupDist} onChange={e => update('warmupDist', e.target.value)} className="w-full bg-transparent py-2 px-3 outline-none font-black text-sm text-center" placeholder="0" />
+                  <select value={form.warmupUnit} onChange={e => update('warmupUnit', e.target.value)} className="bg-slate-100 px-2 text-[10px] font-black text-slate-500 outline-none"><option value="km">km</option><option value="m">m</option></select>
+                </div>
+              </div>
+
+              {/* 複合步驟列表 */}
+              <div className="space-y-3">
+                {form.complexSteps.map((step, index) => (
+                  <div key={step.id} className="bg-white border border-slate-200 shadow-sm rounded-[20px] p-4 relative animate-in slide-in-from-bottom-2">
+                    <button onClick={() => removeComplexStep(step.id)} className="absolute -top-2 -right-2 w-6 h-6 bg-slate-200 text-slate-500 rounded-full flex items-center justify-center text-xs font-bold hover:bg-red-100 hover:text-red-500">✕</button>
+                    
+                    {step.type === 'run' ? (
+                      <div>
+                        <div className="text-[11px] font-black text-blue-600 mb-3 flex items-center gap-1.5"><div className="w-2 h-2 rounded-full bg-blue-500"></div>第 {index + 1} 回：跑步訓練</div>
+                        <div className="grid grid-cols-3 gap-2">
+                          <div className="flex bg-slate-50 rounded-xl border border-slate-100 overflow-hidden">
+                             <input type="number" value={step.distance} onChange={e=>updateComplexStep(step.id, 'distance', e.target.value)} className="w-full bg-transparent py-2.5 px-2 outline-none font-black text-sm text-center" placeholder="距離" />
+                             <select value={step.distUnit} onChange={e=>updateComplexStep(step.id, 'distUnit', e.target.value)} className="bg-slate-100 px-1.5 text-[10px] font-black text-slate-500 outline-none"><option value="m">m</option><option value="km">km</option></select>
+                          </div>
+                          <div className="flex bg-slate-50 rounded-xl border border-slate-100 overflow-hidden">
+                             <input type="number" value={step.sets} onChange={e=>updateComplexStep(step.id, 'sets', e.target.value)} className="w-full bg-transparent py-2.5 px-2 outline-none font-black text-sm text-center" placeholder="組數" />
+                             <span className="flex items-center px-2 text-[10px] font-bold text-slate-400 bg-slate-100">組</span>
+                          </div>
+                          <div className="flex bg-slate-50 rounded-xl border border-slate-100 overflow-hidden">
+                             <input type="text" value={step.pace} onChange={e=>updateComplexStep(step.id, 'pace', e.target.value)} className="w-full bg-transparent py-2.5 px-2 outline-none font-black text-sm text-center" placeholder="配速" />
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bg-slate-50/50 -m-4 p-4 rounded-[20px]">
+                        <div className="text-[11px] font-black text-slate-500 mb-3 flex items-center gap-1.5"><Timer size={12}/>休息 / 舒緩跑</div>
+                        <div className="flex gap-2 mb-2">
+                          <button onClick={()=>updateComplexStep(step.id, 'restMode', 'time')} className={`flex-1 py-1.5 text-[10px] font-bold rounded-lg ${step.restMode==='time'?'bg-white shadow border border-slate-200':'text-slate-400'}`}>時間</button>
+                          <button onClick={()=>updateComplexStep(step.id, 'restMode', 'distance')} className={`flex-1 py-1.5 text-[10px] font-bold rounded-lg ${step.restMode==='distance'?'bg-white shadow border border-slate-200':'text-slate-400'}`}>距離(舒緩跑)</button>
+                        </div>
+                        {step.restMode === 'time' ? (
+                           <div className="flex bg-white rounded-xl border border-slate-200 overflow-hidden w-full">
+                             <input type="number" value={step.timeValue} onChange={e=>updateComplexStep(step.id, 'timeValue', e.target.value)} className="w-full bg-transparent py-2.5 px-3 outline-none font-black text-sm text-center" placeholder="輸入時間" />
+                             <select value={step.timeUnit} onChange={e=>updateComplexStep(step.id, 'timeUnit', e.target.value)} className="bg-slate-100 px-3 text-[10px] font-black text-slate-500 outline-none"><option value="min">min</option><option value="s">s</option></select>
+                           </div>
+                        ) : (
+                           <div className="flex bg-white rounded-xl border border-slate-200 overflow-hidden w-full">
+                             <input type="number" value={step.distance} onChange={e=>updateComplexStep(step.id, 'distance', e.target.value)} className="w-full bg-transparent py-2.5 px-3 outline-none font-black text-sm text-center" placeholder="舒緩跑距離" />
+                             <select value={step.distUnit} onChange={e=>updateComplexStep(step.id, 'distUnit', e.target.value)} className="bg-slate-100 px-3 text-[10px] font-black text-slate-500 outline-none"><option value="m">m</option><option value="km">km</option></select>
+                           </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {/* 新增按鈕區塊 (去除 Emoji) */}
+              <div className="relative flex justify-center mt-2">
+                {!showAddMenu ? (
+                  <button onClick={() => setShowAddMenu(true)} className="flex items-center gap-1 text-[11px] font-black text-blue-600 bg-blue-50 px-4 py-2 rounded-full hover:bg-blue-100 transition"><Plus size={14}/> 新增訓練內容</button>
+                ) : (
+                  <div className="flex gap-2 animate-in fade-in zoom-in-95 duration-200 bg-white p-1.5 rounded-full shadow-lg border border-slate-100">
+                    <button onClick={() => addComplexStep('run')} className="text-[11px] font-black text-white bg-blue-500 px-4 py-2 rounded-full">跑步</button>
+                    <button onClick={() => addComplexStep('rest')} className="text-[11px] font-black text-slate-600 bg-slate-100 px-4 py-2 rounded-full">休息 / 舒緩跑</button>
+                    <button onClick={() => setShowAddMenu(false)} className="text-[10px] font-bold text-slate-400 px-2">取消</button>
+                  </div>
+                )}
+              </div>
+
+              {/* 整體重複次數 */}
+              <div className="bg-slate-800 text-white p-4 rounded-[20px] flex items-center justify-between shadow-lg mt-4">
+                <span className="text-[12px] font-black flex items-center gap-2"><RefreshCw size={14} className="text-green-400"/>以上組合重複次數</span>
+                <div className="flex bg-slate-700 rounded-xl overflow-hidden w-24 border border-slate-600">
+                  <input type="number" value={form.complexRepeat} onChange={e => update('complexRepeat', e.target.value)} className="w-full bg-transparent py-2 px-3 outline-none font-black text-sm text-center text-white" placeholder="1" />
+                  <span className="flex items-center px-2 text-[10px] font-bold text-slate-300 bg-slate-600">次</span>
+                </div>
+              </div>
+              
+              {/* 冷卻跑 (Cool Down) - 放於組合重複之後 */}
+              <div className="bg-slate-50 p-4 rounded-[20px] flex items-center justify-between border border-slate-100">
+                <span className="text-[12px] font-black text-slate-600 flex items-center gap-2"><div className="w-1.5 h-4 bg-blue-400 rounded-full"></div>冷卻跑 (Cool-down)</span>
+                <div className="flex bg-white rounded-xl shadow-sm border border-slate-100 w-32 overflow-hidden">
+                  <input type="number" value={form.cooldownDist} onChange={e => update('cooldownDist', e.target.value)} className="w-full bg-transparent py-2 px-3 outline-none font-black text-sm text-center" placeholder="0" />
+                  <select value={form.cooldownUnit} onChange={e => update('cooldownUnit', e.target.value)} className="bg-slate-100 px-2 text-[10px] font-black text-slate-500 outline-none"><option value="km">km</option><option value="m">m</option></select>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 舊版簡單模式 (Easy Run) */}
+          {!form.isComplex && form.mode !== 'TRAIL' && form.mode !== 'CUSTOM' && form.mode !== '' && (
+            <div className="grid grid-cols-2 gap-x-4 gap-y-5 animate-in fade-in">
+               <div className="space-y-1.5"><label className="text-[10px] font-black text-slate-400">距離</label><div className="flex bg-slate-50 rounded-xl border border-slate-100 focus-within:ring-2 focus-within:ring-blue-500"><input type="number" value={form.distance} onChange={e => update('distance', e.target.value)} className="w-full bg-transparent py-3 px-3 outline-none font-black text-lg" placeholder="0" /><span className="flex items-center px-3 text-xs font-black text-slate-400 bg-slate-100">{form.distUnit}</span></div></div>
+               {MODES[form.mode].hasSets && <div className="space-y-1.5"><label className="text-[10px] font-black text-slate-400">組數</label><div className="flex bg-slate-50 rounded-xl border border-slate-100 focus-within:ring-2 focus-within:ring-blue-500"><input type="number" value={form.sets} onChange={e => update('sets', e.target.value)} className="w-full bg-transparent py-3 px-3 outline-none font-black text-lg text-center" placeholder="1" /><span className="flex items-center px-3 text-xs font-black text-slate-400 bg-slate-100">組</span></div></div>}
+               <div className="space-y-1.5"><label className="text-[10px] font-black text-slate-400">配速</label><input type="text" value={form.pace} onChange={e => update('pace', e.target.value)} className="w-full bg-slate-50 py-3 px-4 rounded-xl border border-slate-100 outline-none focus:ring-2 focus:ring-blue-500 font-black" placeholder="e.g. 4:30" /></div>
+            </div>
+          )}
+
+          <div className="space-y-2 pb-10">
+            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">備註 / 心得</label>
+            <textarea value={form.notes} onChange={e => update('notes', e.target.value)} className="w-full bg-slate-50 p-4 rounded-[20px] border border-slate-100 outline-none focus:ring-2 focus:ring-blue-500 font-medium min-h-[100px] resize-none text-sm" placeholder="填寫今天的狀態..." />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
